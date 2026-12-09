@@ -93,6 +93,16 @@ if [ ! -f .service ]; then
   say "Installing the login service"
   ./svc.sh install
 fi
+
+# The runner's launch file asks for its own security session (SessionCreate).
+# A job in such a session cannot use the signing keys in the login keychain:
+# codesign fails with errSecInternalComponent. Run in the user's session.
+plist="$(cat .service)"
+if /usr/libexec/PlistBuddy -c 'Print :SessionCreate' "$plist" >/dev/null 2>&1; then
+  say "Letting jobs use the login keychain"
+  ./svc.sh stop >/dev/null 2>&1 || true
+  /usr/libexec/PlistBuddy -c 'Delete :SessionCreate' "$plist"
+fi
 ./svc.sh start >/dev/null 2>&1 || true
 
 say "Waiting for GitHub to see the runner"
