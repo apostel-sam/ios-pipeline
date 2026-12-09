@@ -50,9 +50,32 @@ Pin Xcode with a `.xcode-version` file (`27.2`) at the repository root or next
 to the project. The check fails with the reason when this Mac has a different
 version.
 
+## TestFlight release
+
+One workflow archives, signs, uploads, tags the commit `testflight/<build>`,
+records the release in T-Minus and sets TestFlight's What to Test from the
+pending notes. The header of
+[`.github/workflows/testflight.yml`](.github/workflows/testflight.yml) has the
+few lines an app's repository needs.
+
+Signing happens on the Mac, so no repository holds signing secrets:
+
+```bash
+scripts/setup-signing.sh <key-id> <issuer-id>   # App Store Connect API key, Admin role
+scripts/setup-signing.sh status
+```
+
+The key file stays in `~/.appstoreconnect/private_keys/`. Without this setup
+the workflow signs with the Apple account signed in to Xcode.
+
+Each app's repository has one secret, `TMINUS_KEY` (the project's full ingest
+key from T-Minus), for the release notes. Set the app's workflow as the
+project's release target in T-Minus and its Ship button starts a release.
+
+Run the workflow with `dry-run` to archive unsigned without uploading.
+
 ## Not here yet
 
-- Release to TestFlight through T Minus
 - Fallback to Xcode Cloud when the Mac is offline or fails the preflight
 - New-app bootstrap (bundle id, TestFlight group, tester)
 - App Store release checklist

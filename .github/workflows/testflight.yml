@@ -1,0 +1,366 @@
+# Reusable TestFlight release for an iOS app, on the organisation's Mac runner.
+#
+# What a run does:
+#   1. stops early when the app did not change since the last `testflight/*` tag
+#      (unless `force`)
+#   2. reads the pending release notes from T-Minus
+#   3. archives, signs and uploads to TestFlight
+#   4. tags the commit `testflight/<build>`, records the release in T-Minus
+#      (which takes the pending notes) and sets TestFlight's What to Test
+#
+# Signing uses the App Store Connect API key configured on the Mac with
+# scripts/setup-signing.sh, or else the Apple account signed in to Xcode there.
+# No repository needs signing secrets.
+#
+# In the app's repository, `.github/workflows/testflight.yml`:
+#
+#   name: TestFlight
+#   on:
+#     workflow_dispatch:
+#       inputs:
+#         force:
+#           description: Ship even if the app didn't change since the last build
+#           type: boolean
+#           default: false
+#         dry-run:
+#           description: Archive unsigned; no upload, tag or release
+#           type: boolean
+#           default: false
+#   concurrency:
+#     group: testflight
+#     cancel-in-progress: false
+#   permissions:
+#     contents: write
+#   jobs:
+#     testflight:
+#       uses: apostel-sam/ios-pipeline/.github/workflows/testflight.yml@main
+#       with:
+#         project: MyApp.xcodeproj
+#         scheme: MyApp
+#         bundle-id: com.example.MyApp
+#         team-id: ABCDE12345
+#         force: ${{ inputs.force || false }}
+#         dry-run: ${{ inputs.dry-run || false }}
+#       secrets:
+#         TMINUS_KEY: ${{ secrets.TMINUS_KEY }}
+#
+# Set that workflow as the project's release target in T-Minus and its Ship
+# button starts a release.
+name: TestFlight
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: Path to the .xcodeproj, relative to working-directory
+        type: string
+        required: true
+      scheme:
+        type: string
+        required: true
+      bundle-id:
+        type: string
+        required: true
+      team-id:
+        description: Apple developer team id
+        type: string
+        required: true
+      working-directory:
+        type: string
+        default: "."
+      xcodegen:
+        description: Run `xcodegen generate` before building
+        type: boolean
+        default: false
+      destination:
+        type: string
+        default: generic/platform=iOS
+      whats-new-path:
+        description: >-
+          Where to write the notes as JSON before the build, relative to
+          working-directory, for apps that show them in a "What's new" screen
+        type: string
+        default: ""
+      force:
+        description: Ship even if the app didn't change since the last TestFlight build
+        type: boolean
+        default: false
+      dry-run:
+        description: Archive unsigned; no upload, tag or release
+        type: boolean
+        default: false
+      version:
+        description: Version (empty = the project's MARKETING_VERSION)
+        type: string
+        default: ""
+      build:
+        description: Build number (empty = UTC time, yyyymmddHHMM)
+        type: string
+        default: ""
+    secrets:
+      TMINUS_KEY:
+        description: The project's full T-Minus ingest key. Without it builds ship without notes.
+        required: false
+
+permissions:
+  # Pushes the testflight/<build> tag after an upload.
+  contents: write
+
+jobs:
+  testflight:
+    name: TestFlight${{ inputs.dry-run && ' (dry run)' || '' }}
+    runs-on: [self-hosted, macOS, ios-pipeline]
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      PROJECT: ${{ inputs.project }}
+      SCHEME: ${{ inputs.scheme }}
+      BUNDLE_ID: ${{ inputs.bundle-id }}
+      TEAM_ID: ${{ inputs.team-id }}
+      DESTINATION: ${{ inputs.destination }}
+      XCODEGEN: ${{ inputs.xcodegen }}
+      WHATS_NEW_PATH: ${{ inputs.whats-new-path }}
+      FORCE: ${{ inputs.force }}
+      DRY_RUN: ${{ inputs.dry-run }}
+      INPUT_VERSION: ${{ inputs.version }}
+      INPUT_BUILD: ${{ inputs.build }}
+      TMINUS_KEY: ${{ secrets.TMINUS_KEY }}
+      TMINUS_URL: ${{ vars.TMINUS_URL }}
+      PIPELINE: ${{ github.workspace }}/.ios-pipeline
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Fetch the pipeline scripts
+        uses: actions/checkout@v4
+        with:
+          repository: apostel-sam/ios-pipeline
+          path: .ios-pipeline
+          persist-credentials: false
+
+      - name: Anything new since the last TestFlight build?
+        id: changes
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          last="$(git tag --list 'testflight/*' --sort=-creatordate | head -n 1)"
+          if [ "$FORCE" = "true" ] || [ "$DRY_RUN" = "true" ]; then
+            echo "Forced"
+            echo "ship=true" >> "$GITHUB_OUTPUT"
+          elif [ -z "$last" ]; then
+            echo "No earlier TestFlight build tag"
+            echo "ship=true" >> "$GITHUB_OUTPUT"
+          elif git diff --quiet "$last" HEAD -- . ':(exclude).github' ':(exclude)*.md'; then
+            echo "::notice::Nothing changed in the app since $last; not shipping (tick force to ship anyway)."
+            echo "ship=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "App changes since $last:"
+            git diff --stat "$last" HEAD -- . ':(exclude).github' ':(exclude)*.md' | tail -n 1
+            echo "ship=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Fails early, with the reason, when this Mac cannot build the app.
+      - name: Preflight
+        if: steps.changes.outputs.ship == 'true'
+        run: |
+          want=""
+          for f in .xcode-version "$GITHUB_WORKSPACE/.xcode-version"; do
+            if [ -f "$f" ]; then want="$(tr -d '[:space:]' < "$f")"; break; fi
+          done
+          dev=/Applications/Xcode.app/Contents/Developer
+          if [ -n "$want" ] && [ -d "/Applications/Xcode-$want.app" ]; then
+            dev="/Applications/Xcode-$want.app/Contents/Developer"
+          fi
+          if [ ! -d "$dev" ]; then
+            echo "::error::Xcode is not installed at $dev"
+            exit 1
+          fi
+          have="$(DEVELOPER_DIR="$dev" xcodebuild -version | awk 'NR==1 {print $2}')"
+          if [ -n "$want" ] && [ "$have" != "$want" ]; then
+            echo "::error::.xcode-version asks for Xcode $want, this Mac has $have"
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
+          echo "Xcode $have"
+          if [ "$XCODEGEN" = "true" ] && ! command -v xcodegen >/dev/null; then
+            echo "::error::xcodegen is not installed on this Mac (brew install xcodegen)"
+            exit 1
+          fi
+
+      - name: Generate Xcode project
+        if: steps.changes.outputs.ship == 'true' && inputs.xcodegen
+        run: xcodegen generate
+
+      - name: Version and build
+        id: meta
+        if: steps.changes.outputs.ship == 'true'
+        run: |
+          set -euo pipefail
+          build="${INPUT_BUILD:-$(date -u +%Y%m%d%H%M)}"
+          version="${INPUT_VERSION:-}"
+          if [ -z "$version" ]; then
+            version="$(xcodebuild -showBuildSettings -project "$PROJECT" -scheme "$SCHEME" -configuration Release 2>/dev/null \
+              | awk '$1 == "MARKETING_VERSION" { print $3; exit }')"
+          fi
+          if [ -z "$version" ]; then
+            echo "::error::Could not read MARKETING_VERSION for scheme $SCHEME"
+            exit 1
+          fi
+          echo "Version $version, build $build"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+      - name: Pending notes from T-Minus
+        if: steps.changes.outputs.ship == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD: ${{ steps.meta.outputs.build }}
+        run: |
+          set -euo pipefail
+          # Never fails: without TMINUS_KEY, or when T-Minus is down, the notes are empty.
+          /usr/bin/python3 "$PIPELINE/scripts/tminus.py" next \
+            --out "$RUNNER_TEMP/whats-new.json" \
+            --text-out "$RUNNER_TEMP/what-to-test.txt" \
+            --version "$VERSION" --build "$BUILD"
+          if [ -n "$WHATS_NEW_PATH" ]; then
+            cp "$RUNNER_TEMP/whats-new.json" "$WHATS_NEW_PATH"
+          fi
+
+      - name: Archive${{ inputs.dry-run && '' || ' and upload' }}
+        if: steps.changes.outputs.ship == 'true'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD: ${{ steps.meta.outputs.build }}
+        run: |
+          set -euo pipefail
+          export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+          auth=()
+          signing=()
+          if [ "$DRY_RUN" = "true" ]; then
+            echo "Dry run: archiving unsigned, nothing is uploaded"
+            signing=( CODE_SIGNING_ALLOWED=NO )
+          else
+            auth=( -allowProvisioningUpdates )
+            conf="$HOME/.config/ios-pipeline/asc.env"
+            if [ -f "$conf" ]; then
+              # shellcheck disable=SC1090
+              . "$conf"
+              key_path="${ASC_KEY_PATH:-$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8}"
+              if [ ! -f "$key_path" ]; then
+                echo "::error::The App Store Connect key file configured on this Mac is missing (scripts/setup-signing.sh status)"
+                exit 1
+              fi
+              echo "Signing with the App Store Connect API key on this Mac"
+              auth+=(
+                -authenticationKeyPath "$key_path"
+                -authenticationKeyID "$ASC_KEY_ID"
+                -authenticationKeyIssuerID "$ASC_ISSUER_ID"
+              )
+            else
+              echo "Signing with the Apple account signed in to Xcode on this Mac"
+            fi
+          fi
+
+          archive="$RUNNER_TEMP/app.xcarchive"
+          log="$RUNNER_TEMP/archive.log"
+
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+            <key>uploadSymbols</key><true/>
+          </dict>
+          </plist>
+          PLIST
+
+          xcodebuild -version
+          echo "Archiving $SCHEME $VERSION ($BUILD)"
+
+          status=0
+          xcodebuild archive \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -destination "$DESTINATION" \
+            -configuration Release \
+            -archivePath "$archive" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData-release" \
+            ${auth[@]+"${auth[@]}"} \
+            "MARKETING_VERSION=$VERSION" \
+            "CURRENT_PROJECT_VERSION=$BUILD" \
+            ${signing[@]+"${signing[@]}"} \
+            > "$log" 2>&1 || status=$?
+
+          if [ $status -ne 0 ]; then
+            tail -n 60 "$log"
+            echo "===== COMPILER ERRORS ====="
+            grep -E "^/.*: (error|fatal error): |error: " "$log" | sed "s|$GITHUB_WORKSPACE/||" | sort -u | head -n 200 || true
+            exit $status
+          fi
+          echo "Archived"
+
+          if [ "$DRY_RUN" = "true" ]; then
+            exit 0
+          fi
+
+          xcodebuild -exportArchive \
+            -archivePath "$archive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+            -exportPath "$RUNNER_TEMP/export" \
+            "${auth[@]}"
+
+      - name: Tag the build
+        if: steps.changes.outputs.ship == 'true' && !inputs.dry-run
+        env:
+          BUILD: ${{ steps.meta.outputs.build }}
+        run: |
+          # The next run compares against this tag.
+          cd "$GITHUB_WORKSPACE"
+          git tag "testflight/$BUILD" "$GITHUB_SHA"
+          git push origin "testflight/$BUILD"
+
+      - name: Record the release in T-Minus
+        if: steps.changes.outputs.ship == 'true' && !inputs.dry-run
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD: ${{ steps.meta.outputs.build }}
+        run: |
+          /usr/bin/python3 "$PIPELINE/scripts/tminus.py" cut \
+            --version "$VERSION ($BUILD)" \
+            --commit "$GITHUB_SHA" \
+            --url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+      - name: TestFlight What to Test
+        if: steps.changes.outputs.ship == 'true' && !inputs.dry-run
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          BUILD: ${{ steps.meta.outputs.build }}
+        run: |
+          conf="$HOME/.config/ios-pipeline/asc.env"
+          if [ -f "$conf" ]; then
+            # shellcheck disable=SC1090
+            . "$conf"
+            export KEY_ID="$ASC_KEY_ID" ISSUER_ID="$ASC_ISSUER_ID"
+            export KEY_PATH="${ASC_KEY_PATH:-$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8}"
+          fi
+          /usr/bin/python3 "$PIPELINE/scripts/tminus.py" what-to-test \
+            --notes "$RUNNER_TEMP/what-to-test.txt" \
+            --bundle-id "$BUNDLE_ID" \
+            --version "$VERSION" --build "$BUILD" \
+            --timeout 30
+
+      - name: Clean up
+        if: always()
+        run: |
+          rm -rf "$RUNNER_TEMP"/app.xcarchive "$RUNNER_TEMP"/export "$RUNNER_TEMP"/DerivedData-release
+          if [ -n "$WHATS_NEW_PATH" ]; then git checkout -- "$WHATS_NEW_PATH" 2>/dev/null || true; fi
