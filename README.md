@@ -74,8 +74,14 @@ project's release target in T-Minus and its Ship button starts a release.
 
 Run the workflow with `dry-run` to archive unsigned without uploading.
 
+Every release also makes sure the app has an internal TestFlight group that
+gets all builds, with the team's account holder in it, so a new app's first
+build reaches your phone without a visit to App Store Connect. The group is
+called "Sam"; add `TESTFLIGHT_GROUP=` or `TESTFLIGHT_TESTERS=a@b.c,d@e.f` to
+`~/.config/ios-pipeline/asc.env` to change the name or add team members.
+
 ## Not here yet
 
 - Fallback to Xcode Cloud when the Mac is offline or fails the preflight
-- New-app bootstrap (bundle id, TestFlight group, tester)
+- New-app bootstrap (bundle id, app record)
 - App Store release checklist

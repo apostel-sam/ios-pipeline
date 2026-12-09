@@ -7,6 +7,8 @@
 #   3. archives, signs and uploads to TestFlight
 #   4. tags the commit `testflight/<build>`, records the release in T-Minus
 #      (which takes the pending notes) and sets TestFlight's What to Test
+#   5. makes sure the app has an internal TestFlight group that gets every
+#      build, with the account holder in it (scripts/testers.py)
 #
 # Signing uses the App Store Connect API key configured on the Mac with
 # scripts/setup-signing.sh, or else the Apple account signed in to Xcode there.
@@ -339,6 +341,22 @@ jobs:
             --version "$VERSION ($BUILD)" \
             --commit "$GITHUB_SHA" \
             --url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
+      # A new app's first build already reaches your phone: an internal group
+      # that gets every build, with the account holder in it.
+      - name: TestFlight testers
+        if: steps.changes.outputs.ship == 'true' && !inputs.dry-run
+        run: |
+          conf="$HOME/.config/ios-pipeline/asc.env"
+          if [ -f "$conf" ]; then
+            set -a
+            # shellcheck disable=SC1090
+            . "$conf"
+            set +a
+            export KEY_ID="$ASC_KEY_ID" ISSUER_ID="$ASC_ISSUER_ID"
+            export KEY_PATH="${ASC_KEY_PATH:-$HOME/.appstoreconnect/private_keys/AuthKey_$ASC_KEY_ID.p8}"
+          fi
+          /usr/bin/python3 "$PIPELINE/scripts/testers.py" --bundle-id "$BUNDLE_ID"
 
       - name: TestFlight What to Test
         if: steps.changes.outputs.ship == 'true' && !inputs.dry-run
