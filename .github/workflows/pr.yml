@@ -1,0 +1,118 @@
+# Reusable pull request check for an iOS app: builds each configuration for the
+# simulator, unsigned, on the organisation's Mac runner.
+#
+# In the app's repository:
+#
+#   jobs:
+#     pr:
+#       uses: apostel-sam/ios-pipeline/.github/workflows/pr.yml@main
+#       with:
+#         project: MyApp.xcodeproj
+#         scheme: MyApp
+#
+# The job holds no secrets, so it is safe to run on pull requests. Outside
+# contributors' runs still wait for approval (organisation setting), because
+# the runner is a personal Mac.
+name: PR checks
+
+on:
+  workflow_call:
+    inputs:
+      project:
+        description: Path to the .xcodeproj, relative to working-directory
+        type: string
+        required: true
+      scheme:
+        type: string
+        required: true
+      working-directory:
+        description: Directory holding the project (and project.yml when xcodegen is on)
+        type: string
+        default: "."
+      xcodegen:
+        description: Run `xcodegen generate` before building
+        type: boolean
+        default: false
+      configurations:
+        description: JSON list of build configurations
+        type: string
+        default: '["Debug", "Release"]'
+      destination:
+        type: string
+        default: generic/platform=iOS Simulator
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.configuration }})
+    runs-on: [self-hosted, macOS, ios-pipeline]
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        configuration: ${{ fromJSON(inputs.configurations) }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      PROJECT: ${{ inputs.project }}
+      SCHEME: ${{ inputs.scheme }}
+      CONFIGURATION: ${{ matrix.configuration }}
+      DESTINATION: ${{ inputs.destination }}
+      XCODEGEN: ${{ inputs.xcodegen }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      # Fails early, with the reason, when this Mac cannot build the app:
+      # the fallback to Xcode Cloud keys off this step.
+      - name: Preflight
+        run: |
+          want=""
+          for f in .xcode-version "$GITHUB_WORKSPACE/.xcode-version"; do
+            if [ -f "$f" ]; then want="$(tr -d '[:space:]' < "$f")"; break; fi
+          done
+
+          # The runner's xcode-select may point at the Command Line Tools, so
+          # every later step gets DEVELOPER_DIR. A pinned version may live in
+          # /Applications/Xcode-<version>.app next to the default Xcode.
+          dev=/Applications/Xcode.app/Contents/Developer
+          if [ -n "$want" ] && [ -d "/Applications/Xcode-$want.app" ]; then
+            dev="/Applications/Xcode-$want.app/Contents/Developer"
+          fi
+          if [ ! -d "$dev" ]; then
+            echo "::error::Xcode is not installed at $dev"
+            exit 1
+          fi
+          have="$(DEVELOPER_DIR="$dev" xcodebuild -version | awk 'NR==1 {print $2}')"
+          if [ -n "$want" ] && [ "$have" != "$want" ]; then
+            echo "::error::.xcode-version asks for Xcode $want, this Mac has $have"
+            exit 1
+          fi
+          echo "DEVELOPER_DIR=$dev" >> "$GITHUB_ENV"
+          echo "Xcode $have"
+
+          if [ "$XCODEGEN" = "true" ] && ! command -v xcodegen >/dev/null; then
+            echo "::error::xcodegen is not installed on this Mac (brew install xcodegen)"
+            exit 1
+          fi
+
+      - name: Generate Xcode project
+        if: inputs.xcodegen
+        run: xcodegen generate
+
+      # A private DerivedData per job: sharing the default one with an open
+      # Xcode session corrupts its build database.
+      - name: Build
+        run: |
+          xcodebuild build \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration "$CONFIGURATION" \
+            -destination "$DESTINATION" \
+            -derivedDataPath "$RUNNER_TEMP/DerivedData" \
+            -quiet \
+            CODE_SIGNING_ALLOWED=NO

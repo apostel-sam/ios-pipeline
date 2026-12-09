@@ -1,0 +1,28 @@
+# Proves the organisation runner picks up jobs and shows what it can build with.
+name: Runner check
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/runner-check.yml
+      - scripts/setup-runner.sh
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: [self-hosted, macOS, ios-pipeline]
+    timeout-minutes: 5
+    env:
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+    steps:
+      - name: Toolchain
+        run: |
+          echo "runner: $RUNNER_NAME ($RUNNER_ARCH)"
+          sw_vers -productVersion
+          xcodebuild -version
+          xcodegen --version
+          ls -d /Applications/Xcode*.app
