@@ -72,6 +72,19 @@ Each app's repository has one secret, `TMINUS_KEY` (the project's full ingest
 key from T-Minus), for the release notes. Set the app's workflow as the
 project's release target in T-Minus and its Ship button starts a release.
 
+An app on more than one platform lists the others in `also`; they ship with the
+same version and build number, and nothing uploads until every one of them
+archived:
+
+```yaml
+      also: |
+        MyAppTV | generic/platform=tvOS
+        MyAppMac | generic/platform=macOS
+```
+
+In a repository that holds more than the app, set `paths` (`paths: ios`), so a
+change to the website alone doesn't ship a build.
+
 Run the workflow with `dry-run` to archive unsigned without uploading.
 
 Every release also makes sure the app has an internal TestFlight group that
