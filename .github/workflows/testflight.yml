@@ -349,6 +349,19 @@ jobs:
               grep -E "^/.*: (error|fatal error): |error: " "$log" | sed "s|$GITHUB_WORKSPACE/||" | sort -u | head -n 200 || true
               exit $status
             fi
+            # A fixed number in an Info.plist (XcodeGen's default) beats the one above,
+            # and App Store Connect then refuses the upload as a duplicate.
+            while IFS= read -r plist; do
+              got="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist" 2>/dev/null || true)"
+              if [ "$got" != "$BUILD" ]; then
+                bundle="${plist%/Info.plist}"
+                bundle="$(basename "${bundle%/Contents}")"
+                echo "::error::$bundle in $scheme has build number '$got', not $BUILD. Set CFBundleVersion to \$(CURRENT_PROJECT_VERSION) in its Info.plist."
+                exit 1
+              fi
+            done < <(find "$RUNNER_TEMP/app-$i.xcarchive/Products/Applications" \
+              \( -path '*.app/Info.plist' -o -path '*.appex/Info.plist' -o -path '*.app/Contents/Info.plist' -o -path '*.appex/Contents/Info.plist' \) \
+              -not -path '*.bundle/*' -not -path '*.framework/*')
             echo "Archived"
             i=$((i + 1))
           done
