@@ -77,6 +77,19 @@ on:
       destination:
         type: string
         default: generic/platform=iOS
+      also:
+        description: >-
+          More platforms of the same app to ship with the same version and build
+          number, one `scheme | destination` per line
+        type: string
+        default: ""
+      paths:
+        description: >-
+          Paths that count as the app, relative to the repository root and
+          separated by spaces. A release is skipped when none of them changed
+          since the last build.
+        type: string
+        default: "."
       whats-new-path:
         description: >-
           Where to write the notes as JSON before the build, relative to
@@ -122,6 +135,8 @@ jobs:
       BUNDLE_ID: ${{ inputs.bundle-id }}
       TEAM_ID: ${{ inputs.team-id }}
       DESTINATION: ${{ inputs.destination }}
+      ALSO: ${{ inputs.also }}
+      APP_PATHS: ${{ inputs.paths }}
       XCODEGEN: ${{ inputs.xcodegen }}
       WHATS_NEW_PATH: ${{ inputs.whats-new-path }}
       FORCE: ${{ inputs.force }}
@@ -150,18 +165,19 @@ jobs:
           set -euo pipefail
           cd "$GITHUB_WORKSPACE"
           last="$(git tag --list 'testflight/*' --sort=-creatordate | head -n 1)"
+          read -r -a paths <<< "$APP_PATHS"
           if [ "$FORCE" = "true" ] || [ "$DRY_RUN" = "true" ]; then
             echo "Forced"
             echo "ship=true" >> "$GITHUB_OUTPUT"
           elif [ -z "$last" ]; then
             echo "No earlier TestFlight build tag"
             echo "ship=true" >> "$GITHUB_OUTPUT"
-          elif git diff --quiet "$last" HEAD -- . ':(exclude).github' ':(exclude)*.md'; then
+          elif git diff --quiet "$last" HEAD -- "${paths[@]}" ':(exclude).github' ':(exclude)*.md'; then
             echo "::notice::Nothing changed in the app since $last; not shipping (tick force to ship anyway)."
             echo "ship=false" >> "$GITHUB_OUTPUT"
           else
             echo "App changes since $last:"
-            git diff --stat "$last" HEAD -- . ':(exclude).github' ':(exclude)*.md' | tail -n 1
+            git diff --stat "$last" HEAD -- "${paths[@]}" ':(exclude).github' ':(exclude)*.md' | tail -n 1
             echo "ship=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -268,9 +284,6 @@ jobs:
             fi
           fi
 
-          archive="$RUNNER_TEMP/app.xcarchive"
-          log="$RUNNER_TEMP/archive.log"
-
           cat > "$RUNNER_TEMP/ExportOptions.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -287,39 +300,73 @@ jobs:
           PLIST
 
           xcodebuild -version
-          echo "Archiving $SCHEME $VERSION ($BUILD)"
 
-          status=0
-          xcodebuild archive \
-            -project "$PROJECT" \
-            -scheme "$SCHEME" \
-            -destination "$DESTINATION" \
-            -configuration Release \
-            -archivePath "$archive" \
-            -derivedDataPath "$RUNNER_TEMP/DerivedData-release" \
-            ${auth[@]+"${auth[@]}"} \
-            "MARKETING_VERSION=$VERSION" \
-            "CURRENT_PROJECT_VERSION=$BUILD" \
-            ${signing[@]+"${signing[@]}"} \
-            > "$log" 2>&1 || status=$?
+          # One "scheme|destination" per platform.
+          platforms=( "$SCHEME|$DESTINATION" )
+          while IFS='|' read -r scheme destination; do
+            scheme="$(printf '%s' "$scheme" | sed 's/^ *//; s/ *$//')"
+            destination="$(printf '%s' "$destination" | sed 's/^ *//; s/ *$//')"
+            [ -n "$scheme" ] || continue
+            if [ -z "$destination" ]; then
+              echo "::error::'also' needs 'scheme | destination' on every line, got '$scheme'"
+              exit 1
+            fi
+            platforms+=( "$scheme|$destination" )
+          done <<< "$ALSO"
 
-          if [ $status -ne 0 ]; then
-            tail -n 60 "$log"
-            echo "===== COMPILER ERRORS ====="
-            grep -E "^/.*: (error|fatal error): |error: " "$log" | sed "s|$GITHUB_WORKSPACE/||" | sort -u | head -n 200 || true
-            exit $status
-          fi
-          echo "Archived"
+          # Every platform archives before the first upload, so a compile error
+          # in one doesn't leave a release with half its platforms.
+          i=0
+          for platform in "${platforms[@]}"; do
+            scheme="${platform%%|*}"
+            destination="${platform#*|}"
+            log="$RUNNER_TEMP/archive-$i.log"
+            sign=( ${signing[@]+"${signing[@]}"} )
+            case "$destination" in
+              # A development profile needs a registered Apple TV: archive
+              # unsigned, the export signs for the App Store.
+              *tvOS*) sign=( CODE_SIGNING_ALLOWED=NO ) ;;
+            esac
+            echo "Archiving $scheme $VERSION ($BUILD) for $destination"
+            status=0
+            xcodebuild archive \
+              -project "$PROJECT" \
+              -scheme "$scheme" \
+              -destination "$destination" \
+              -configuration Release \
+              -archivePath "$RUNNER_TEMP/app-$i.xcarchive" \
+              -derivedDataPath "$RUNNER_TEMP/DerivedData-release" \
+              ${auth[@]+"${auth[@]}"} \
+              "DEVELOPMENT_TEAM=$TEAM_ID" \
+              "MARKETING_VERSION=$VERSION" \
+              "CURRENT_PROJECT_VERSION=$BUILD" \
+              ${sign[@]+"${sign[@]}"} \
+              > "$log" 2>&1 || status=$?
+
+            if [ $status -ne 0 ]; then
+              tail -n 60 "$log"
+              echo "===== COMPILER ERRORS ($scheme) ====="
+              grep -E "^/.*: (error|fatal error): |error: " "$log" | sed "s|$GITHUB_WORKSPACE/||" | sort -u | head -n 200 || true
+              exit $status
+            fi
+            echo "Archived"
+            i=$((i + 1))
+          done
+          echo "PLATFORM_COUNT=$i" >> "$GITHUB_ENV"
 
           if [ "$DRY_RUN" = "true" ]; then
             exit 0
           fi
 
-          xcodebuild -exportArchive \
-            -archivePath "$archive" \
-            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
-            -exportPath "$RUNNER_TEMP/export" \
-            "${auth[@]}"
+          n=0
+          while [ $n -lt $i ]; do
+            xcodebuild -exportArchive \
+              -archivePath "$RUNNER_TEMP/app-$n.xcarchive" \
+              -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" \
+              -exportPath "$RUNNER_TEMP/export-$n" \
+              "${auth[@]}"
+            n=$((n + 1))
+          done
 
       - name: Tag the build
         if: steps.changes.outputs.ship == 'true' && !inputs.dry-run
@@ -375,10 +422,10 @@ jobs:
             --notes "$RUNNER_TEMP/what-to-test.txt" \
             --bundle-id "$BUNDLE_ID" \
             --version "$VERSION" --build "$BUILD" \
-            --timeout 30
+            --expected "$PLATFORM_COUNT" --timeout 30
 
       - name: Clean up
         if: always()
         run: |
-          rm -rf "$RUNNER_TEMP"/app.xcarchive "$RUNNER_TEMP"/export "$RUNNER_TEMP"/DerivedData-release
+          rm -rf "$RUNNER_TEMP"/app-*.xcarchive "$RUNNER_TEMP"/export-* "$RUNNER_TEMP"/DerivedData-release
           if [ -n "$WHATS_NEW_PATH" ]; then git checkout -- "$WHATS_NEW_PATH" 2>/dev/null || true; fi
