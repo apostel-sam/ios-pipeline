@@ -104,7 +104,9 @@ def ensure(args, asc):
         if args.dry_run:
             added.append(email)
             continue
-        existing = asc("GET", "/v1/betaTesters?" + urllib.parse.urlencode({"filter[email]": email}))["data"]
+        # Apple keeps one tester record per app, and refuses (409) to put another app's in this group.
+        query = urllib.parse.urlencode({"filter[email]": email, "filter[apps]": app_id})
+        existing = asc("GET", f"/v1/betaTesters?{query}")["data"]
         if existing:
             asc(
                 "POST",
